@@ -27,14 +27,17 @@ class ServerStore extends ChangeNotifier {
 
   Future<void> addProfile(
     ServerProfile profile, {
-    required String credential,
+    String? credential,
     String? keyPassphrase,
   }) async {
     if (!canAddServer) {
       throw StateError('Maximum limit of $maxServers servers reached.');
     }
 
-    await _storageService.saveCredential(profile.authMethod.credentialTag, credential);
+    final credentialTag = profile.authMethod.credentialTag;
+    if (credentialTag != null && credential != null && credential.isNotEmpty) {
+      await _storageService.saveCredential(credentialTag, credential);
+    }
 
     if (profile.authMethod is SSHKeyAuth) {
       final auth = profile.authMethod as SSHKeyAuth;
@@ -52,15 +55,22 @@ class ServerStore extends ChangeNotifier {
     ServerProfile profile, {
     String? newCredential,
     String? newKeyPassphrase,
+    bool clearCredential = false,
     bool clearKeyPassphrase = false,
   }) async {
     final index = _profiles.indexWhere((p) => p.id == profile.id);
     if (index == -1) return;
 
     final oldProfile = _profiles[index];
+    final credentialTag = profile.authMethod.credentialTag;
 
-    if (newCredential != null && newCredential.isNotEmpty) {
-      await _storageService.saveCredential(profile.authMethod.credentialTag, newCredential);
+    if (credentialTag != null && newCredential != null && newCredential.isNotEmpty) {
+      await _storageService.saveCredential(credentialTag, newCredential);
+    } else if (clearCredential || credentialTag == null) {
+      final oldCredentialTag = oldProfile.authMethod.credentialTag;
+      if (oldCredentialTag != null) {
+        await _storageService.deleteCredential(oldCredentialTag);
+      }
     }
 
     if (profile.authMethod is SSHKeyAuth) {
@@ -88,7 +98,10 @@ class ServerStore extends ChangeNotifier {
     if (index == -1) return;
 
     final profile = _profiles.removeAt(index);
-    await _storageService.deleteCredential(profile.authMethod.credentialTag);
+    final credentialTag = profile.authMethod.credentialTag;
+    if (credentialTag != null) {
+      await _storageService.deleteCredential(credentialTag);
+    }
     if (profile.authMethod is SSHKeyAuth && (profile.authMethod as SSHKeyAuth).passphraseTag != null) {
       await _storageService.deleteCredential((profile.authMethod as SSHKeyAuth).passphraseTag!);
     }
@@ -96,8 +109,10 @@ class ServerStore extends ChangeNotifier {
     notifyListeners();
   }
 
-  Future<String?> getCredential(ServerProfile profile) {
-    return _storageService.retrieveCredential(profile.authMethod.credentialTag);
+  Future<String?> getCredential(ServerProfile profile) async {
+    final credentialTag = profile.authMethod.credentialTag;
+    if (credentialTag == null) return null;
+    return _storageService.retrieveCredential(credentialTag);
   }
 
   Future<String?> getKeyPassphrase(ServerProfile profile) async {

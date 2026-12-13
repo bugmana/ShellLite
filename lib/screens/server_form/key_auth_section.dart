@@ -43,12 +43,8 @@ class KeyAuthSection extends StatelessWidget {
               enableSuggestions: false,
               style: const TextStyle(fontFamily: 'monospace', fontSize: 12),
               decoration: const InputDecoration(
-                  labelText: 'Private key',
+                  labelText: 'Private key (optional)',
                   hintText: 'Paste your OpenSSH private key'),
-              onChanged: onKeyChanged,
-              validator: (value) =>
-                  !hasStoredKey && (value == null || value.trim().isEmpty)
-                      ? 'Private key is required'
-                      : null),
+              onChanged: onKeyChanged),
       ]);
 }

@@ -30,10 +30,12 @@ class _PasswordAuthSectionState extends State<PasswordAuthSection> {
       obscureText: _obscurePassword,
       onChanged: (_) => setState(() {}),
       decoration: InputDecoration(
-        labelText: 'Password',
-        hintText: widget.isEditing && widget.controller.text.isEmpty
+        labelText: 'Password (optional)',
+        hintText: widget.isEditing &&
+                widget.hasStoredPassword &&
+                widget.controller.text.isEmpty
             ? '•••••••• (Stored password)'
-            : 'Enter password',
+            : 'Leave blank for passwordless / Tailscale SSH',
         prefixIcon: const Icon(Icons.lock_outline_rounded, size: 20),
         suffixIcon: Row(
           mainAxisSize: MainAxisSize.min,
@@ -58,12 +60,6 @@ class _PasswordAuthSectionState extends State<PasswordAuthSection> {
           ],
         ),
       ),
-      validator: (val) {
-        if (!widget.hasStoredPassword && (val == null || val.isEmpty)) {
-          return 'Password is required';
-        }
-        return null;
-      },
     );
   }
 }

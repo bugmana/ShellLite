@@ -39,6 +39,7 @@ class _ServerFormScreenState extends State<ServerFormScreen> {
   bool _obscureKey = false;
   bool _isKeyEncrypted = false;
   bool _isLoadingCredential = false;
+  bool _hadLoadedCredential = false;
   bool _persistSession = false;
   bool _submitted = false;
   String? _keyValidationError;
@@ -68,13 +69,17 @@ class _ServerFormScreenState extends State<ServerFormScreen> {
   }
 
   Future<void> _loadExistingCredential(ServerProfile profile) async {
+    if (profile.authMethod is NoAuth) return;
     setState(() => _isLoadingCredential = true);
     final store = context.read<ServerStore>();
     final cred = await store.getCredential(profile);
     if (mounted && cred != null) {
+      if (cred.isNotEmpty) {
+        _hadLoadedCredential = true;
+      }
       if (profile.authMethod.type == AuthType.password) {
         _passwordController.text = cred;
-      } else {
+      } else if (profile.authMethod.type == AuthType.sshKey) {
         _keyController.text = cred;
         _isKeyEncrypted = SSHKeyParser.isEncrypted(cred);
         final pass = await store.getKeyPassphrase(profile);
@@ -147,32 +152,60 @@ class _ServerFormScreenState extends State<ServerFormScreen> {
       return;
     }
 
-    String? keyPassphrase;
-    if (_authType == AuthType.sshKey) {
-      final key = _cleanKey(_keyController.text);
-      keyPassphrase = _keyPassphraseController.text;
-      try {
-        SSHKeyParser.parse(key,
-            passphrase: keyPassphrase.isNotEmpty ? keyPassphrase : null);
-      } catch (e) {
-        setState(() => _keyValidationError =
-            e.toString().replaceAll('SSHKeyException: ', ''));
-        return;
-      }
-    }
-
+    final existingProfile = widget.existingProfile;
     final store = context.read<ServerStore>();
     final port =
         int.tryParse(_portController.text.trim()) ?? SSHConfig.defaultPort;
-    final id = widget.existingProfile?.id ?? const Uuid().v4();
+    final id = existingProfile?.id ?? const Uuid().v4();
     final tag = StorageConfig.buildCredentialTag(id);
-    final passphraseTag = (keyPassphrase != null && keyPassphrase.isNotEmpty)
-        ? StorageConfig.buildKeyPassphraseTag(id)
-        : null;
 
-    final authMethod = _authType == AuthType.password
-        ? PasswordAuth(credentialTag: tag)
-        : SSHKeyAuth(privateKeyTag: tag, passphraseTag: passphraseTag);
+    String? keyPassphrase;
+    late final AuthMethod authMethod;
+    var credential = '';
+    var clearCredential = false;
+
+    if (_authType == AuthType.none) {
+      authMethod = const NoAuth();
+      clearCredential = true;
+    } else if (_authType == AuthType.password) {
+      final rawPassword = _passwordController.text;
+      if (rawPassword.isNotEmpty) {
+        authMethod = PasswordAuth(credentialTag: tag);
+        credential = rawPassword;
+      } else if (existingProfile != null &&
+          !_hadLoadedCredential &&
+          existingProfile.authMethod.type == AuthType.password) {
+        authMethod = PasswordAuth(credentialTag: tag);
+      } else {
+        authMethod = const NoAuth();
+        clearCredential = true;
+      }
+    } else {
+      final key = _cleanKey(_keyController.text);
+      if (key.isNotEmpty) {
+        keyPassphrase = _keyPassphraseController.text;
+        try {
+          SSHKeyParser.parse(key,
+              passphrase: keyPassphrase.isNotEmpty ? keyPassphrase : null);
+        } catch (e) {
+          setState(() => _keyValidationError =
+              e.toString().replaceAll('SSHKeyException: ', ''));
+          return;
+        }
+        final passphraseTag = keyPassphrase.isNotEmpty
+            ? StorageConfig.buildKeyPassphraseTag(id)
+            : null;
+        authMethod = SSHKeyAuth(privateKeyTag: tag, passphraseTag: passphraseTag);
+        credential = key;
+      } else if (existingProfile != null &&
+          !_hadLoadedCredential &&
+          existingProfile.authMethod is SSHKeyAuth) {
+        authMethod = existingProfile.authMethod;
+      } else {
+        authMethod = const NoAuth();
+        clearCredential = true;
+      }
+    }
 
     final initialCmd = _initialCommandController.text.trim();
     final tmuxSession = _tmuxSessionNameController.text.trim();
@@ -191,14 +224,10 @@ class _ServerFormScreenState extends State<ServerFormScreen> {
       tmuxSessionName: tmuxSession.isNotEmpty ? tmuxSession : null,
     );
 
-    final credential = _authType == AuthType.password
-        ? _passwordController.text
-        : _cleanKey(_keyController.text);
-
-    if (widget.existingProfile == null) {
+    if (existingProfile == null) {
       await store.addProfile(
         profile,
-        credential: credential,
+        credential: credential.isNotEmpty ? credential : null,
         keyPassphrase: keyPassphrase,
       );
     } else {
@@ -206,6 +235,7 @@ class _ServerFormScreenState extends State<ServerFormScreen> {
         profile,
         newCredential: credential.isNotEmpty ? credential : null,
         newKeyPassphrase: keyPassphrase,
+        clearCredential: clearCredential,
         clearKeyPassphrase: keyPassphrase == null || keyPassphrase.isEmpty,
       );
     }
@@ -284,7 +314,13 @@ class _ServerFormScreenState extends State<ServerFormScreen> {
                       _buildSectionHeader('Authentication', theme),
                       const SizedBox(height: 10),
                       SegmentedButton<AuthType>(
+                        showSelectedIcon: false,
                         segments: const [
+                          ButtonSegment(
+                            value: AuthType.none,
+                            label: Text('None'),
+                            icon: Icon(Icons.lock_open_rounded, size: 18),
+                          ),
                           ButtonSegment(
                             value: AuthType.password,
                             label: Text('Password'),
@@ -310,11 +346,20 @@ class _ServerFormScreenState extends State<ServerFormScreen> {
                       ),
                       const SizedBox(height: 16),
 
-                      if (_authType == AuthType.password)
+                      if (_authType == AuthType.none)
+                        Text(
+                          'Connects without a stored password or SSH key (e.g. Tailscale SSH or passwordless servers).',
+                          style: TextStyle(
+                            color: theme.textSecondary,
+                            fontSize: 13,
+                          ),
+                        )
+                      else if (_authType == AuthType.password)
                         PasswordAuthSection(
                           controller: _passwordController,
                           isEditing: isEditing,
                           hasStoredPassword: isEditing &&
+                              !_hadLoadedCredential &&
                               widget.existingProfile?.authMethod.type ==
                                   AuthType.password,
                           theme: theme,
@@ -324,6 +369,7 @@ class _ServerFormScreenState extends State<ServerFormScreen> {
                           keyController: _keyController,
                           isEditing: isEditing,
                           hasStoredKey: isEditing &&
+                              !_hadLoadedCredential &&
                               widget.existingProfile?.authMethod.type ==
                                   AuthType.sshKey,
                           obscureKey: _obscureKey,

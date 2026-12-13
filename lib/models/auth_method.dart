@@ -1,17 +1,19 @@
-enum AuthType { password, sshKey }
+enum AuthType { none, password, sshKey }
 
 /// Represents how ShellLite authenticates with an SSH server.
 sealed class AuthMethod {
   const AuthMethod();
 
   AuthType get type;
-  String get credentialTag;
+  String? get credentialTag;
 
   Map<String, dynamic> toJson();
 
   factory AuthMethod.fromJson(Map<String, dynamic> json) {
     final type = json['type'] as String;
     switch (type) {
+      case 'none':
+        return const NoAuth();
       case 'password':
         return PasswordAuth(credentialTag: json['credentialTag'] as String);
       case 'sshKey':
@@ -23,6 +25,32 @@ sealed class AuthMethod {
         throw ArgumentError('Unknown auth type: $type');
     }
   }
+}
+
+class NoAuth extends AuthMethod {
+  const NoAuth();
+
+  @override
+  AuthType get type => AuthType.none;
+
+  @override
+  String? get credentialTag => null;
+
+  @override
+  Map<String, dynamic> toJson() => {
+        'type': 'none',
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is NoAuth && runtimeType == other.runtimeType;
+
+  @override
+  int get hashCode => runtimeType.hashCode;
+
+  @override
+  String toString() => 'NoAuth()';
 }
 
 class PasswordAuth extends AuthMethod {

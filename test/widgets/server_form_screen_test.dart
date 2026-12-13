@@ -37,11 +37,14 @@ void main() {
   }
 
   testWidgets(
-      'corrected fields clear errors and password can be cleared immediately',
+      'corrected fields clear errors and saving without password creates a NoAuth server',
       (tester) async {
     await tester.pumpWidget(createTestWidget());
     await tester.tap(find.text('Save'));
     await tester.pumpAndSettle();
+    expect(find.text('Host is required'), findsOneWidget);
+    expect(find.text('Username is required'), findsOneWidget);
+    expect(find.text('Password is required'), findsNothing);
     final fields = find.byType(TextFormField);
     await tester.enterText(fields.at(0), '192.0.2.1');
     await tester.enterText(fields.at(1), 'test');
@@ -49,14 +52,17 @@ void main() {
     await tester.pump();
     expect(find.text('Host is required'), findsNothing);
     expect(find.text('Username is required'), findsNothing);
-    expect(find.text('Password is required'), findsNothing);
     final clear = find.byTooltip('Clear password');
     expect(clear, findsOneWidget);
     await tester.ensureVisible(clear);
     await tester.tap(clear);
     await tester.pump();
     expect(find.byTooltip('Clear password'), findsNothing);
-    expect(find.text('Password is required'), findsOneWidget);
+    await tester.tap(find.text('Save'));
+    await tester.pumpAndSettle();
+    expect(serverStore.profiles.length, 1);
+    expect(serverStore.profiles.single.authMethod, const NoAuth());
+    expect(await serverStore.getCredential(serverStore.profiles.single), isNull);
   });
 
   testWidgets(
