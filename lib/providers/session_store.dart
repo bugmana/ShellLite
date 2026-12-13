@@ -38,26 +38,26 @@ class OpenSession {
 
 class SessionStore extends ChangeNotifier {
   final StorageService _storageService;
-  final Map<String, OpenSession> _sessions = {};
-  String? _activeSessionId;
+  OpenSession? _session;
 
   SessionStore({StorageService? storageService})
       : _storageService = storageService ?? StorageService();
 
-  String? get activeSessionId => _activeSessionId;
-  OpenSession? get activeSession =>
-      _activeSessionId != null ? _sessions[_activeSessionId] : null;
+  String? get activeSessionId => _session?.id;
+  OpenSession? get activeSession => _session;
 
-  bool hasActiveSession(String profileId) => _sessions.containsKey(profileId);
-  bool hasOpenSession(String profileId) => _sessions.containsKey(profileId);
+  bool hasActiveSession(String profileId) => _session?.id == profileId;
+  bool hasOpenSession(String profileId) => _session?.id == profileId;
 
   bool isSessionConnected(String profileId) {
-    final session = _sessions[profileId];
+    final session = getSession(profileId);
     if (session == null) return false;
     return session.connectionState == SSHConnectionState.connected ||
         session.connectionState == SSHConnectionState.connecting;
   }
-  OpenSession? getSession(String profileId) => _sessions[profileId];
+
+  OpenSession? getSession(String profileId) =>
+      _session?.id == profileId ? _session : null;
 
   bool _isAppBackgrounded = false;
   bool get isAppBackgrounded => _isAppBackgrounded;
@@ -65,24 +65,61 @@ class SessionStore extends ChangeNotifier {
   void setAppBackgrounded(bool backgrounded) {
     if (_isAppBackgrounded == backgrounded) return;
     _isAppBackgrounded = backgrounded;
-    if (backgrounded) {
-      // Pause any active auto-reconnect countdown timers while app is asleep
-      for (final session in _sessions.values) {
-        _cancelAutoReconnectTimer(session);
-      }
+    if (backgrounded && _session != null) {
+      // Pause any active auto-reconnect countdown timer while app is asleep.
+      _cancelAutoReconnectTimer(_session!);
     }
   }
 
-  OpenSession getOrCreateSession(ServerProfile profile) {
-    // Enforce single server session: close other running sessions
-    final otherIds = _sessions.keys.where((k) => k != profile.id).toList();
-    for (final id in otherIds) {
-      closeSession(id);
+  /// Checks and recovers the active SSH socket when Android/iOS returns to foreground.
+  Future<void> handleAppResumed() async {
+    setAppBackgrounded(false);
+    final session = _session;
+    if (session == null) return;
+
+    if (session.connectionState == SSHConnectionState.connected) {
+      if (!session.sshService.isSocketAlive) {
+        await _recoverDeadSession(session);
+        return;
+      }
+
+      // Active ping probe to detect zombie / half-open TCP sockets killed by OS while asleep.
+      final isAlive = await session.sshService.probeConnection();
+      if (!isAlive &&
+          _session == session &&
+          session.connectionState == SSHConnectionState.connected) {
+        await _recoverDeadSession(session);
+      }
+    } else if (session.connectionState == SSHConnectionState.disconnected ||
+        session.connectionState == SSHConnectionState.error) {
+      // Socket was disconnected while user was away: auto-reconnect cleanly on resume.
+      await reconnectSession(session.id, isManual: true);
+    }
+  }
+
+  Future<void> _recoverDeadSession(OpenSession session) async {
+    await session.sshService.disconnect();
+    if (_session != session) return;
+    updateSessionConnectionState(
+      session.id,
+      SSHConnectionState.disconnected,
+      wasConnected: true,
+      triggerAutoReconnect: true,
+    );
+  }
+
+  OpenSession getOrCreateSession(
+    ServerProfile profile, {
+    int? initialWidth,
+    int? initialHeight,
+  }) {
+    final existing = _session;
+    if (existing != null && existing.id != profile.id) {
+      closeSession(existing.id);
     }
 
-    if (_sessions.containsKey(profile.id)) {
-      _activeSessionId = profile.id;
-      final existingSession = _sessions[profile.id]!;
+    if (_session != null && _session!.id == profile.id) {
+      final existingSession = _session!;
       existingSession.profile = profile;
       if (existingSession.connectionState == SSHConnectionState.disconnected ||
           existingSession.connectionState == SSHConnectionState.error) {
@@ -96,6 +133,12 @@ class SessionStore extends ChangeNotifier {
       maxLines: TerminalConfig.maxScrollbackLines,
       mouseHandler: const ShellLiteMouseHandler(),
     );
+    if (initialWidth != null &&
+        initialWidth > 0 &&
+        initialHeight != null &&
+        initialHeight > 0) {
+      terminal.resize(initialWidth, initialHeight);
+    }
     final controller = TerminalSelectionController(terminal);
     final sshService = SSHService(storageService: _storageService);
 
@@ -116,11 +159,10 @@ class SessionStore extends ChangeNotifier {
       connectionState: SSHConnectionState.connecting,
     );
 
-    _sessions[profile.id] = session;
-    _activeSessionId = profile.id;
+    _session = session;
     notifyListeners();
 
-    _connectSession(session);
+    unawaited(_connectSession(session));
     return session;
   }
 
@@ -133,15 +175,24 @@ class SessionStore extends ChangeNotifier {
       );
     }
 
+    final width = session.terminal.viewWidth > 0
+        ? session.terminal.viewWidth
+        : TerminalConfig.defaultWidth;
+    final height = session.terminal.viewHeight > 0
+        ? session.terminal.viewHeight
+        : TerminalConfig.defaultHeight;
+
     await session.sshService.connect(
       profile: session.profile,
-      terminalWidth: session.terminal.viewWidth > 0 ? session.terminal.viewWidth : TerminalConfig.defaultWidth,
-      terminalHeight: session.terminal.viewHeight > 0 ? session.terminal.viewHeight : TerminalConfig.defaultHeight,
+      terminalWidth: width,
+      terminalHeight: height,
       storageService: _storageService,
       onOutput: (output) {
+        if (_session != session) return;
         session.terminal.write(output);
       },
       onStateChange: (state, error) {
+        if (_session != session) return;
         session.connectionState = state;
         if (state == SSHConnectionState.connected) {
           final wasReconnecting = session.wasConnected;
@@ -184,19 +235,19 @@ class SessionStore extends ChangeNotifier {
   }
 
   void cancelAutoReconnect(String sessionId) {
-    final session = _sessions[sessionId];
+    final session = getSession(sessionId);
     if (session == null) return;
     _cancelAutoReconnectTimer(session);
     session.autoReconnectCancelled = true;
     if (session.connectionState == SSHConnectionState.connecting) {
-      session.sshService.disconnect();
+      unawaited(session.sshService.disconnect());
       session.connectionState = SSHConnectionState.disconnected;
     }
     notifyListeners();
   }
 
   void triggerAutoReconnect(String sessionId) {
-    final session = _sessions[sessionId];
+    final session = getSession(sessionId);
     if (session == null) return;
     session.autoReconnectCancelled = false;
     _scheduleAutoReconnect(session);
@@ -217,11 +268,22 @@ class SessionStore extends ChangeNotifier {
 
     _cancelAutoReconnectTimer(session);
 
-    // Initial drop: reconnect as soon as possible (immediately, 0s delay)
+    // Initial drop: reconnect asynchronously on the next microtask to avoid
+    // re-entering SSHService.connect() from inside its own state callback.
     if (session.autoReconnectAttempts == 0) {
       session.autoReconnectAttempts = 1;
       notifyListeners();
-      reconnectSession(session.id);
+      Future.microtask(() {
+        if (_session != session ||
+            session.autoReconnectCancelled ||
+            _isAppBackgrounded) {
+          return;
+        }
+        if (session.connectionState == SSHConnectionState.disconnected ||
+            session.connectionState == SSHConnectionState.error) {
+          unawaited(reconnectSession(session.id));
+        }
+      });
       return;
     }
 
@@ -230,13 +292,19 @@ class SessionStore extends ChangeNotifier {
     session.autoReconnectCountdown = SSHConfig.autoReconnectDelay.inSeconds;
     notifyListeners();
 
-    session.autoReconnectTimer = Timer.periodic(const Duration(seconds: 1), (timer) {
-      if (session.autoReconnectCountdown == null || session.autoReconnectCountdown! <= 1) {
+    session.autoReconnectTimer =
+        Timer.periodic(const Duration(seconds: 1), (timer) {
+      if (_session != session) {
+        timer.cancel();
+        return;
+      }
+      if (session.autoReconnectCountdown == null ||
+          session.autoReconnectCountdown! <= 1) {
         _cancelAutoReconnectTimer(session);
         if (!session.autoReconnectCancelled &&
             (session.connectionState == SSHConnectionState.disconnected ||
-             session.connectionState == SSHConnectionState.error)) {
-          reconnectSession(session.id);
+                session.connectionState == SSHConnectionState.error)) {
+          unawaited(reconnectSession(session.id));
         }
       } else {
         session.autoReconnectCountdown = session.autoReconnectCountdown! - 1;
@@ -246,7 +314,7 @@ class SessionStore extends ChangeNotifier {
   }
 
   Future<void> reconnectSession(String sessionId, {bool isManual = false}) async {
-    final session = _sessions[sessionId];
+    final session = getSession(sessionId);
     if (session == null) return;
     if (session.connectionState == SSHConnectionState.connecting) return;
     _cancelAutoReconnectTimer(session);
@@ -260,15 +328,12 @@ class SessionStore extends ChangeNotifier {
   }
 
   void closeSession(String sessionId) {
-    final session = _sessions.remove(sessionId);
+    final session = getSession(sessionId);
     if (session != null) {
+      _session = null;
       _cancelAutoReconnectTimer(session);
-      session.sshService.disconnect();
+      unawaited(session.sshService.disconnect());
       session.controller.dispose();
-    }
-
-    if (_activeSessionId == sessionId) {
-      _activeSessionId = _sessions.isNotEmpty ? _sessions.keys.last : null;
     }
     notifyListeners();
   }
@@ -279,7 +344,7 @@ class SessionStore extends ChangeNotifier {
     bool? wasConnected,
     bool triggerAutoReconnect = false,
   }) {
-    final session = _sessions[sessionId];
+    final session = getSession(sessionId);
     if (session != null) {
       session.connectionState = state;
       if (wasConnected != null) {
@@ -298,12 +363,13 @@ class SessionStore extends ChangeNotifier {
 
   @override
   void dispose() {
-    for (final session in _sessions.values) {
+    final session = _session;
+    _session = null;
+    if (session != null) {
       _cancelAutoReconnectTimer(session);
-      session.sshService.disconnect();
+      unawaited(session.sshService.disconnect());
       session.controller.dispose();
     }
-    _sessions.clear();
     super.dispose();
   }
 }

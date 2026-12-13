@@ -20,6 +20,8 @@ class SSHService {
   static final _tmuxSanitizeRegex = RegExp(r'[^a-zA-Z0-9_\-]');
 
   /// Builds the persistent tmux startup command with mouse scrolling support enabled.
+  /// Executed via SSH exec with a PTY so tmux starts directly without racing the
+  /// remote interactive login shell's prompt/banner initialization.
   static String buildTmuxCommand(String? rawSessionName) {
     final rawName = rawSessionName?.trim();
     final sessionName = (rawName != null && rawName.isNotEmpty)
@@ -27,15 +29,20 @@ class SSHService {
         : 'shelllite';
 
     // tmux new-session -A -s <name>:
-    // -A: attaches to existing session if it exists, or creates a new session named <name> if stopped/killed outside
-    // Checks if tmux binary exists to prevent terminating parent shell on servers without tmux.
-    // Explicitly forces `mouse on` both globally and on session creation so mouse scrolling works reliably.
-    return 'if command -v tmux >/dev/null 2>&1; then '
+    // -A: attaches to existing session if it exists, or creates a new session named <name>.
+    // Wrapped in POSIX `sh -lc` so it works across bash/zsh/fish/tcsh and loads profile PATH,
+    // and falls back to the user's login shell if tmux is not installed.
+    final script =
+        'PATH="\$PATH:/usr/local/bin:/opt/homebrew/bin:\$HOME/.local/bin"; '
+        'export PATH; '
+        'if command -v tmux >/dev/null 2>&1; then '
         'tmux set -g mouse on 2>/dev/null; '
         'exec tmux new-session -A -s "$sessionName" \\; set -g mouse on; '
         'else '
         'printf "\\r\\n\\033[33m[ShellLite] Notice: tmux is not installed on this host. Falling back to default shell.\\033[0m\\r\\n"; '
+        'exec "\${SHELL:-/bin/sh}" -l; '
         'fi';
+    return "sh -lc '$script'";
   }
 
   final StorageService _storageService;
@@ -68,6 +75,12 @@ class SSHService {
 
   final List<int> _inputBuffer = [];
   static const int _maxInputBufferSize = 256;
+  static const Duration _shellReadySettleDelay = Duration(milliseconds: 250);
+  static const Duration _shellReadyMaxWait = Duration(milliseconds: 1500);
+
+  Timer? _startupSettleTimer;
+  Timer? _startupMaxWaitTimer;
+  String? _pendingStartupCommand;
 
   /// Proactively probes the SSH connection with a keep-alive message to detect
   /// half-open / zombie sockets after waking from sleep.
@@ -112,7 +125,9 @@ class SSHService {
       String? password;
       List<SSHKeyPair>? keyPairs;
 
-      if (auth is PasswordAuth) {
+      if (auth is NoAuth) {
+        // Connects without a stored password or private key (e.g. SSH "none" / Tailscale SSH).
+      } else if (auth is PasswordAuth) {
         password = await storage.retrieveCredential(auth.credentialTag);
         if (password == null || password.isEmpty) {
           throw Exception('No password found for server profile.');
@@ -151,13 +166,13 @@ class SSHService {
         keepAliveInterval: SSHConfig.keepAliveInterval,
         onVerifyHostKey: (String type, Uint8List fingerprintBytes) async {
           final fp = utf8.decode(fingerprintBytes);
-          final knownFp = await _storageService.getKnownHostFingerprint(
+          final knownFp = await storage.getKnownHostFingerprint(
             profile.host,
             profile.port,
           );
           if (knownFp == null) {
             // TOFU (Trust-On-First-Use): Store fingerprint on initial connection
-            await _storageService.saveKnownHostFingerprint(
+            await storage.saveKnownHostFingerprint(
               profile.host,
               profile.port,
               fp,
@@ -177,36 +192,71 @@ class SSHService {
         return;
       }
 
-      // Start PTY shell with latest resolved dimensions
-      _shellSession = await _client!.shell(
-        pty: SSHPtyConfig(
-          type: 'xterm-256color',
-          width: _terminalWidth,
-          height: _terminalHeight,
-          pixelWidth: _pixelWidth,
-          pixelHeight: _pixelHeight,
-        ),
+      final requestedWidth = _terminalWidth;
+      final requestedHeight = _terminalHeight;
+      final requestedPixelWidth = _pixelWidth;
+      final requestedPixelHeight = _pixelHeight;
+
+      final ptyConfig = SSHPtyConfig(
+        type: 'xterm-256color',
+        width: requestedWidth,
+        height: requestedHeight,
+        pixelWidth: requestedPixelWidth,
+        pixelHeight: requestedPixelHeight,
       );
+
+      String? deferredShellCommand;
+      if (profile.persistSession) {
+        final tmuxCmd = buildTmuxCommand(profile.tmuxSessionName);
+        try {
+          _shellSession = await _client!.execute(tmuxCmd, pty: ptyConfig);
+        } catch (_) {
+          // Fallback for restricted SSH servers that disallow exec channels.
+          _shellSession = await _client!.shell(pty: ptyConfig);
+          deferredShellCommand = tmuxCmd;
+        }
+      } else {
+        _shellSession = await _client!.shell(pty: ptyConfig);
+        final initialCmd = profile.initialCommand?.trim();
+        if (initialCmd != null && initialCmd.isNotEmpty) {
+          deferredShellCommand = initialCmd;
+        }
+      }
+
+      if (currentEpoch != _connectionEpoch) {
+        await disconnect();
+        return;
+      }
 
       _state = SSHConnectionState.connected;
       onStateChange(_state, null);
 
-      // Explicitly synchronize terminal dimensions to avoid any race condition with early layouts
-      try {
-        _shellSession!.resizeTerminal(
+      if (currentEpoch != _connectionEpoch || _shellSession == null) return;
+
+      // Sync dimensions only if layout/keyboard resized while the channel was opening.
+      if (_terminalWidth != requestedWidth ||
+          _terminalHeight != requestedHeight ||
+          _pixelWidth != requestedPixelWidth ||
+          _pixelHeight != requestedPixelHeight) {
+        resizeTerminal(
           _terminalWidth,
           _terminalHeight,
           _pixelWidth,
           _pixelHeight,
         );
-      } catch (_) {}
+      }
+
+      if (deferredShellCommand != null) {
+        _scheduleShellStartupCommand(currentEpoch, deferredShellCommand);
+      }
 
       // Decode stream using stateful Utf8Decoder to prevent multi-byte UTF-8 character
-      // truncation/corruption across packet boundaries in long sessions and TUI apps
+      // truncation/corruption across packet boundaries in long sessions and TUI apps.
       _stdoutSub = _shellSession!.stdout
           .cast<List<int>>()
           .transform(const Utf8Decoder(allowMalformed: true))
           .listen((data) {
+        _noteShellOutputForStartup(currentEpoch);
         onOutput(data);
       });
 
@@ -217,52 +267,90 @@ class SSHService {
         onOutput(data);
       });
 
-      final currentSession = _shellSession;
-      final currentClient = _client;
+      final currentSession = _shellSession!;
+      final currentClient = _client!;
 
-      currentSession!.done.then((_) {
-        if (_shellSession == currentSession) {
-          disconnect();
-          onStateChange(SSHConnectionState.disconnected, null);
-        }
+      currentSession.done.then((_) {
+        _handleRemoteClosed(currentEpoch, onStateChange);
+      }).catchError((Object e) {
+        _handleRemoteClosed(currentEpoch, onStateChange, error: e);
       });
 
-      currentClient?.done.then((_) {
-        if (_client == currentClient) {
-          disconnect();
-          onStateChange(SSHConnectionState.disconnected, null);
-        }
-      }).catchError((e) {
-        if (_client == currentClient) {
-          _lastError = e.toString();
-          disconnect();
-          onStateChange(SSHConnectionState.error, _lastError);
-        }
+      currentClient.done.then((_) {
+        _handleRemoteClosed(currentEpoch, onStateChange);
+      }).catchError((Object e) {
+        _handleRemoteClosed(currentEpoch, onStateChange, error: e);
       });
 
-      if (profile.persistSession) {
-        final tmuxCmd = buildTmuxCommand(profile.tmuxSessionName);
-        sendInput('$tmuxCmd\n');
-      } else if (profile.initialCommand != null &&
-          profile.initialCommand!.trim().isNotEmpty) {
-        final cmd = profile.initialCommand!.trim();
-        sendInput('$cmd\n');
-      }
-
-      if (_inputBuffer.isNotEmpty) {
-        final buffered = List<int>.from(_inputBuffer);
-        _inputBuffer.clear();
-        try {
-          _shellSession!.write(Uint8List.fromList(buffered));
-        } catch (_) {}
+      if (_pendingStartupCommand == null) {
+        _flushInputBuffer();
       }
     } catch (e) {
       if (currentEpoch != _connectionEpoch) return;
+      await disconnect();
       _state = SSHConnectionState.error;
       _lastError = e.toString();
       onStateChange(_state, _lastError);
-      await disconnect();
     }
+  }
+
+  void _handleRemoteClosed(
+    int epoch,
+    void Function(SSHConnectionState state, String? error) onStateChange, {
+    Object? error,
+  }) {
+    if (epoch != _connectionEpoch) return;
+    final errorMessage = error?.toString();
+    unawaited(disconnect());
+    if (errorMessage != null) {
+      _state = SSHConnectionState.error;
+      _lastError = errorMessage;
+      onStateChange(_state, _lastError);
+    } else {
+      _state = SSHConnectionState.disconnected;
+      onStateChange(_state, null);
+    }
+  }
+
+  void _cancelPendingStartupCommand() {
+    _startupSettleTimer?.cancel();
+    _startupSettleTimer = null;
+    _startupMaxWaitTimer?.cancel();
+    _startupMaxWaitTimer = null;
+    _pendingStartupCommand = null;
+  }
+
+  void _scheduleShellStartupCommand(int epoch, String command) {
+    _cancelPendingStartupCommand();
+    _pendingStartupCommand = command;
+    _startupMaxWaitTimer = Timer(_shellReadyMaxWait, () {
+      _flushPendingStartupCommand(epoch);
+    });
+  }
+
+  void _noteShellOutputForStartup(int epoch) {
+    if (_pendingStartupCommand == null || epoch != _connectionEpoch) return;
+    _startupSettleTimer?.cancel();
+    _startupSettleTimer = Timer(_shellReadySettleDelay, () {
+      _flushPendingStartupCommand(epoch);
+    });
+  }
+
+  void _flushPendingStartupCommand(int epoch) {
+    final command = _pendingStartupCommand;
+    _cancelPendingStartupCommand();
+    if (command == null || epoch != _connectionEpoch) return;
+    sendInput('$command\r');
+    _flushInputBuffer();
+  }
+
+  void _flushInputBuffer() {
+    if (_inputBuffer.isEmpty || _shellSession == null || !isConnected) return;
+    final buffered = List<int>.from(_inputBuffer);
+    _inputBuffer.clear();
+    try {
+      _shellSession!.write(Uint8List.fromList(buffered));
+    } catch (_) {}
   }
 
   void sendInput(String text) {
@@ -297,20 +385,30 @@ class SSHService {
 
   Future<void> disconnect() async {
     _connectionEpoch++;
+    _cancelPendingStartupCommand();
     _inputBuffer.clear();
-    await _stdoutSub?.cancel();
-    await _stderrSub?.cancel();
+
+    final stdoutSub = _stdoutSub;
+    final stderrSub = _stderrSub;
+    final shellSession = _shellSession;
+    final client = _client;
+
     _stdoutSub = null;
     _stderrSub = null;
-
-    _shellSession?.close();
     _shellSession = null;
-
-    _client?.close();
     _client = null;
 
     if (_state != SSHConnectionState.error) {
       _state = SSHConnectionState.disconnected;
     }
+
+    await stdoutSub?.cancel();
+    await stderrSub?.cancel();
+    try {
+      shellSession?.close();
+    } catch (_) {}
+    try {
+      client?.close();
+    } catch (_) {}
   }
 }

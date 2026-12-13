@@ -117,7 +117,11 @@ class _TerminalScreenState extends State<TerminalScreen>
       if (!mounted) return;
       final sessionStore = context.maybeRead<SessionStore>();
       if (sessionStore != null) {
-        sessionStore.getOrCreateSession(widget.profile);
+        sessionStore.getOrCreateSession(
+          widget.profile,
+          initialWidth: _fallbackTerminal.viewWidth,
+          initialHeight: _fallbackTerminal.viewHeight,
+        );
       }
       _focusTerminal();
     });
@@ -182,45 +186,12 @@ class _TerminalScreenState extends State<TerminalScreen>
       if (restoreKeyboard) _focusTerminal();
     }
     final sessionStore = context.maybeRead<SessionStore>();
-    final session = _readSession(context);
-
     if (state == AppLifecycleState.paused ||
         state == AppLifecycleState.hidden) {
       sessionStore?.setAppBackgrounded(true);
     } else if (state == AppLifecycleState.resumed && mounted) {
-      sessionStore?.setAppBackgrounded(false);
-      if (session != null) {
-        if (session.connectionState == SSHConnectionState.connected) {
-          if (!session.sshService.isSocketAlive) {
-            _handleDeadSocketOnResume(session);
-            return;
-          }
-
-          // Active ping probe to detect zombie / half-open TCP sockets killed by OS while asleep
-          session.sshService.probeConnection().then((isAlive) {
-            if (!mounted) return;
-            if (!isAlive &&
-                session.connectionState == SSHConnectionState.connected) {
-              _handleDeadSocketOnResume(session);
-            }
-          });
-        } else if (session.connectionState == SSHConnectionState.disconnected ||
-            session.connectionState == SSHConnectionState.error) {
-          // Socket was disconnected while user was away: auto-reconnect cleanly on resume
-          sessionStore?.reconnectSession(session.id, isManual: true);
-        }
-      }
+      unawaited(sessionStore?.handleAppResumed());
     }
-  }
-
-  void _handleDeadSocketOnResume(OpenSession session) {
-    session.sshService.disconnect();
-    context.maybeRead<SessionStore>()?.updateSessionConnectionState(
-          session.id,
-          SSHConnectionState.disconnected,
-          wasConnected: true,
-          triggerAutoReconnect: true,
-        );
   }
 
   @override
