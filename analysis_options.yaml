@@ -1,6 +1,9 @@
 include: package:flutter_lints/flutter.yaml
 
 analyzer:
+  errors:
+    # Flutter 3.50+ flags package:flutter/material.dart as deprecated_member_use.
+    deprecated_member_use: ignore
   exclude:
     - build/**
     - android/**
